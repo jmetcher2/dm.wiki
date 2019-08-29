@@ -1,7 +1,6 @@
 <!-- MarkdownTOC autolink="true" -->
 
-- [Introduction](#introduction)
-    - [Coding approach](#coding-approach)
+- [Intro](#intro)
     - [Example domain](#example-domain)
 - [Example project construction](#example-project-construction)
     - [AspectJ](#aspectj)
@@ -11,26 +10,14 @@
 - [Initial implementation](#initial-implementation)
     - [Extend the Model object](#extend-the-model-object)
     - [Extend the Spring configuration](#extend-the-spring-configuration)
+    - [Database configuration](#database-configuration)
+    - [Minimal model](#minimal-model)
     - [Add a bootstrapper](#add-a-bootstrapper)
-        - [Bootstrap example](#bootstrap-example)
+    - [Test the new entity and manager](#test-the-new-entity-and-manager)
 
 <!-- /MarkdownTOC -->
 
-# Introduction
-
-dm is a set of base classes and an approach for coding domain models in Java with (usually) JPA.  It aims to get database code out of your model (mostly), and to make model integrity _inherent_, rather than enforced.  These aims are complementary; database coding is intrinsically lacking in encapsulation, which makes integrity something you need to worry about with every line code.
-
-## Coding approach
-
-The mechanism for doing this is to use a collection metaphor with cascading, so we can code to a model that's persisted to a database in pretty much the same way as we code to an in-memory model.  This leads to some differences when compared to more usual persistence code:
-
-* No DAOs - all data lives in collections
-* No "save" - add to collections instead
-* No "delete" - remove from collections instead
-* Very restricted use of constructors - collections are responsible for instantiating validated, consistent domain objects.
-* Validated operations rather than entities - an entity might be valid for one operation, but invalid for another.
-
-All of this while still allowing direct to database coding when needed.
+# Intro
 
 ## Example domain
 
@@ -54,7 +41,7 @@ If you want to write a purely in-memory domain model, you might only need dmbase
 
 ```groovy
 dependencies {
-    compile 'au.id.lagod:dmpersistence:${dmVersion}'
+    compile 'au.id.lagod:dmbase:${dmVersion}'
     test 'junit:junit:4.12';
 }
 ```
@@ -136,28 +123,211 @@ public class AppConfig extends au.id.lagod.dm.persistence.config.AppConfig {
         return Model.getModel(new NullBootstrap());
     }
     
+    // Tell Hibernate where to find our entities
+    @Override
+    protected String[] getPackagesToScan() {
+        return new String[] { "au.id.lagod.dmexample.model.**.*" };
+    }
+    
 
 }
 ```
 
 We've used the provided NullBootstrap here, which is a bootstrapper that does nothing.  We'll talk more about bootstrappers later on once we have a minimal model to bootstrap.
 
-## Add a bootstrapper
+## Database configuration
 
-The idea of a bootstrapper is that the model starts out as pure structure, and if it needs any initial data we have to provide it after instantiation.  
-This mechanism isn't really meant for provisioning or setting up fixtures, although you could use it that way.  Think of it more as ensuring preconditions are met.  
-A common use case is where system-level enums are stored as records in the database - things like status codes.  These rarely change, but structurally they are dynamic data and must be created.  The bootstrapper can do that.
+The dmpersistence project is very explicitly set up as a Spring 5/Hibernate 5 project.  Database connection properties are controlled by system properties:
 
-The other common use case is to connect aggregate roots to database tables.  We're used to the idea of mapping an entity to a record in a table.  This is the equivalent idea, but for collections.  JPA does a good job of mapping child collections (the many side of a one-to-many), but provides nothing for top-level collections.  The bootstrapper can do that for us as well.
+* db.user
+* db.password
+* dburl - the full jdbc connection string
+* driver - fully qualified classname of the driver to use
 
-If you have no need for bootstrapping, use the null bootstrapper as above.
+The first three are mandatory, the last one defaults to jTDS ((i.e. Microsoft SQL Server).
 
-We'll come back 
+There are a bunch of ways to select and set system properties.  We're going to put them into our build file, but only for the test target.  The assumption is that we'll compile our model into a library that will be used by other projects and those projects will define the database settings they want.
 
-### Bootstrap example
+```groovy
+test {
+  systemProperty "db.user", ""
+  systemProperty "db.password", ""
+  systemProperty "dburl", "jdbc:derby:memory:myDb;create=true"
+  systemProperty "driver", "org.apache.derby.jdbc.EmbeddedDriver"
+}
+```
 
-For our bootstrap example we'll introduce a skeleton customer object to the model, and a customer status.
+We're using an embedded, in-memory database with auto-created schema, just for demo purposes.  A real database setup would be quite different to this.
+
+Hibernate  properties can be set by dropping a hibernate.properties file into the classpath.  Again, test only, so downstream projects can define their own properties.
+
+## Minimal model
+
+We'll start with the customer object, which is the top level aggregate root in the system.  We extend the BaseDomainObject class:
 
 ```java
+package au.id.lagod.dmexample.model.customer;
 
+import javax.persistence.Column;
+import javax.persistence.Entity;
+import javax.persistence.GeneratedValue;
+import javax.persistence.GenerationType;
+import javax.persistence.Id;
+import javax.persistence.Table;
+import javax.validation.constraints.Size;
+
+import org.hibernate.validator.constraints.NotBlank;
+
+import au.id.lagod.dm.base.BaseDomainObject;
+import au.id.lagod.dm.base.TextKey;
+
+@Entity
+@Table(name="customers")
+public class Customer extends BaseDomainObject {
+
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @Column(name = "id")            protected Long id;
+    
+    @Column(name="name", length = 255)
+    @NotBlank @Size(max=255)                                            protected String name;
+    
+    @TextKey
+    @Column(name="code", length = 20)
+    @NotBlank @Size(max=20)                                             protected String code;
+
+    protected Customer() {}
+    
+    protected Customer(String code) {
+        this.name = code;
+        this.code = code;
+    }
+    
+    @Override
+    public Long getId() {
+        return id;
+    }
+    
+    public String getName() { return name; }
+    public String getCode() { return code; }
+
+}
 ```
+This is all pretty standard JPA, except for the @TextKey annotation.  @TextKey denotes the natural key for the entity.  It turns out it's incredibly useful (as well as being good practice) to have a natural key.  It's not required, but if it's there the dm code can do all sorts of extra work for you.
+
+We always need a manager, which is like a souped-up collection.  For that we extend the DomainObjectCollectionManager class:
+
+```java
+package au.id.lagod.dmexample.model.customer;
+
+import au.id.lagod.dm.base.DomainObjectCollectionManager;
+
+public class CustomerManager extends DomainObjectCollectionManager<Customer> {
+
+    @Override
+    protected Customer instantiate(String name) {
+        return new Customer(name);
+    }
+
+    @Override
+    public Class<Customer> getManagedObjectClass() {
+        return Customer.class;
+    }
+
+}
+```
+We can fill this out with domain logic later.  For now, the superclass takes care of all the collection management.
+
+Finally, because this is a root collection, we need to make it accessible via the model:
+
+```java
+public class ExampleModel extends au.id.lagod.dm.collections.Model {
+    
+    private CustomerManager customers = new CustomerManager();
+
+    public CustomerManager getCustomers() {
+        return customers;
+    }
+
+}
+```
+
+
+## Add a bootstrapper
+
+Now we need to add a bootstrapper to connect our customer collection (aka manager) to the customer table:
+
+```java
+package au.id.lagod.dmexample.config;
+
+import org.hibernate.SessionFactory;
+
+import au.id.lagod.dm.collections.Model;
+import au.id.lagod.dm.config.Bootstrapper;
+import au.id.lagod.dm.persistence.TableSet;
+import au.id.lagod.dmexample.model.ExampleModel;
+import au.id.lagod.dmexample.model.customer.Customer;
+
+public class InMemoryBootstrapper extends Bootstrapper {
+
+    private SessionFactory sf;
+
+    public InMemoryBootstrapper(SessionFactory sf) {
+        this.sf = sf;
+    }
+
+
+    @Override
+    protected void doBootstrap(Model model) {
+        ExampleModel dmModel = (ExampleModel) model;
+        dmModel.getCustomers().setCollection(new TableSet<Customer>(sf, Customer.class));
+    }
+
+}
+```
+
+Essentially this is is saying to the customer manager "as your backing collection, use this TableSet, which itself is backed by the database".
+
+And then we modify our model configuration to use that bootstrapper:
+
+```java
+public class AppConfig extends au.id.lagod.dm.persistence.config.AppConfig {
+    
+    @Bean(name="model")
+    public ExampleModel getModel(SessionFactory sf) {
+        return ExampleModel.getModel(new InMemoryBootstrapper(sf));
+    }
+    
+
+}
+```
+
+## Test the new entity and manager
+
+Our model classes have a known structure, because they derive from the dm base classes.  That makes it easy to provide test base classes as well, which we can extend to create the test class for an entity:
+
+```java
+package au.id.lagod.dmexample.model;
+
+
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.test.context.ContextConfiguration;
+
+import au.id.lagod.dm.base.DomainObjectCollectionManager;
+import au.id.lagod.dm.test.TextKeyCollectionPersistenceTests;
+import au.id.lagod.dmexample.model.customer.Customer;
+
+@ContextConfiguration(classes = {au.id.lagod.dmexample.config.AppConfig.class})
+public class CustomerTest extends TextKeyCollectionPersistenceTests<Customer>{
+    @Autowired
+    protected ExampleModel model;
+
+
+    @Override
+    protected DomainObjectCollectionManager<Customer> getChildObjectManager() {
+        return model.getCustomers();
+    }
+
+}
+```
+
+Once we've implemented a way to get the collection manager, the test base class can a set of ten basic tests for operations like "get" and "delete".  To this we'd normally add domain specific tests.
