@@ -18,7 +18,7 @@ All of this while still allowing direct to database coding when needed.
 
 # Constructing an example project
 
-See [this guide](./example_project/home.md) for a step-by-step walkthough of coding a dm project from scratch
+See [this guide](example_project.md) for a step-by-step walkthough of coding a dm project from scratch
 
 # Concepts
 
