@@ -1,4 +1,16 @@
-Welcome to the dm wiki!
+<!-- MarkdownTOC autolink="true" -->
+
+- [Introduction](#introduction)
+    - [Coding approach](#coding-approach)
+- [Constructing an example project](#constructing-an-example-project)
+- [Concepts](#concepts)
+    - [TableSet](#tableset)
+    - [Boostrappers](#boostrappers)
+    - [Transparent persistence](#transparent-persistence)
+    - [Test base classes and boilerplate](#test-base-classes-and-boilerplate)
+    - [Performance myths](#performance-myths)
+
+<!-- /MarkdownTOC -->
 
 # Introduction
 
@@ -42,3 +54,24 @@ The other common use case is to connect the model's root collections to their ba
 If you have no need for bootstrapping, use the null bootstrapper as above.
 
 ## Transparent persistence
+
+## Test base classes and boilerplate
+
+The test classes make heavy use of the template method pattern.  Exercising the persistence layer is pretty much the same for most entities, so it makes sense to abstract away the boilerplate and just override the bits you want to vary.  However, there are a couple of tensions operating here.
+
+The first is that over-abstracting makes code hard to understand, but over-repeating makes code error-prone.  We've tried to strike a balance.  For root objects with natural keys, extending TextKeyCollectionPersistenceTests is a clear win - you write one function and get a dozen tests, enough to make sure your persistence mapping is basically working.  For child objects with natural keys, extending BaseChildObjectPersistenceTests is less clear, but still a win.  You write five two or three line functions, and get your dozen tests.
+
+For association objects and/or objects with no natural key, the benefit is less clear.  The base class still provides a lot of useful code, but the test classes are no longer straightforward to read.  To me, it's pretty much a coin toss between going ahead and extending the base classes, or just using them as an example for  writing a standalone class.
+
+The second tension is a consequence of the Java type model, particularly the limitations of generics and annotations.  While it's very easy to say in English "every test class needs a copy of the correct Model subclass", or "every test class needs to reference the Spring configuration", it's difficult to express that cleanly in Java.  So in this case the boilerplate is the lesser of two evils, and we just have to repeat that code all over the place.
+
+## Performance myths
+
+Hibernate is slow.  Everyone knows that, right?
+
+Kind of.  Hibernate is slow and is a bad choice for bulk operations.  Hibernate is also not the best choice for extremely high throughput or very difficult optimization problems.  For the 99.9% of database traffic that doesn't fall into those categories, I'll go out on a limb and claim that Hibernate is _usually_ faster than hand-coded SQL, for a few different reasons:
+
+- Hibernate queries are cached within the session.  Most handwritten code that is well encapsulated ends up doing repetitive querying, i.e. it's too hard to pass around every result we might need into every submodule.  With Hibernate, those repeat queries hit the cache and are essentially free.  This is not just faster, but it encourages clean module boundaries.  It also encourages you _not_ to write your own caching layer, which IME is a never-ending source of bugs.
+- Hibernate queries are _simple_.  People get bent out of shape about Hibernate doing extra queries (the N+1 query problem), and indeed that is a problem for bulk operations.  However, a system that  does lots of simple queries scales more predictably than a system with a few "hand-tuned" megaqueries.  And when the megaquery system hits the scale wall, get ready for months or years of troubleshooting, and probably a rewrite towards doing a larger number of simpler queries.
+- With a well-factored domain model, most queries don't deal with a lot of data.  How many line items are there on an order?  How many employees in a department?  Probably not a billion.  The sweet spot for a domain model is navigating this sort of "human-scale" set - _not_ data crunching, _not_ reporting - and for this scale the difference between bog-standard JPA/Hibernate and hand-crafted JDBC code is imperceptible.
+- Hand-crafted queries are still Hibernate code!  You always have that escape hatch, with a graceful degradation path that looks something like: tuning fetch strategies -> extra lazy collections -> Criteria queries -> HQL queries -> SQL queries -> stored procedures.  This gets you out of jail for the 1% of queries that need it.  If you find yourself doing this a lot, though, something is wrong - unsuitable problem domain, bad modelling, or maybe just unnecessary optimization.

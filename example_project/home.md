@@ -14,6 +14,18 @@
     - [Minimal model](#minimal-model)
     - [Add a bootstrapper](#add-a-bootstrapper)
     - [Test the new entity and manager](#test-the-new-entity-and-manager)
+- [Build out the model](#build-out-the-model)
+    - [Create a child collection](#create-a-child-collection)
+    - [Association objects](#association-objects)
+        - [A note about association schemas](#a-note-about-association-schemas)
+        - [A note about package structure](#a-note-about-package-structure)
+- [Advanced topics](#advanced-topics)
+    - [Finders](#finders)
+    - [Validation](#validation)
+    - [Optimizations](#optimizations)
+    - [Non-cascaded relationships](#non-cascaded-relationships)
+    - [Three-way many-to-many relationships](#three-way-many-to-many-relationships)
+    - [Objects without natural keys](#objects-without-natural-keys)
 
 <!-- /MarkdownTOC -->
 
@@ -67,7 +79,7 @@ and then other packages for non-model stuff, utilities etc.  If my domain needs 
 
 Under the model top level package I tend to have a package per entity, and then subpackages per subentity etc.  This isn't hard-and-fast.  I don't want to have subpackages nested 15 deep, so generally I'll pick some key aggregate roots and pull them up to the model package level.  
 
-The main thing is to have packages with some meaning to the domain, like "users" or "books", rather than structural packages like "entities" or "collections".  If packages have some business context, package protected visibility can be of some use, and God knows we need all the help we can get with defining visibility in Java.
+The main thing is to have packages with some meaning to the domain, like "users" or "books", rather than structural packages like "entities" or "collections".  If packages have some business context, package protected visibility can be of some use, and God knows we need all the help we can get with restricting visibility in Java.
 
 # Initial implementation
 
@@ -214,6 +226,8 @@ public class Customer extends BaseDomainObject {
 ```
 This is all pretty standard JPA, except for the @TextKey annotation.  @TextKey denotes the natural key for the entity.  It turns out it's incredibly useful (as well as being good practice) to have a natural key.  It's not required, but if it's there the dm code can do all sorts of extra work for you.
 
+Note that JPA requires a non-private no-arg constructor.
+
 We always need a manager, which is like a souped-up collection.  For that we extend the DomainObjectCollectionManager class:
 
 ```java
@@ -242,6 +256,8 @@ Finally, because this is a root collection, we need to make it accessible via th
 ```java
 public class ExampleModel extends au.id.lagod.dm.collections.Model {
     
+    ...
+
     private CustomerManager customers = new CustomerManager();
 
     public CustomerManager getCustomers() {
@@ -287,7 +303,7 @@ public class InMemoryBootstrapper extends Bootstrapper {
 
 Essentially this is is saying to the customer manager "as your backing collection, use this TableSet, which itself is backed by the database".
 
-And then we modify our model configuration to use that bootstrapper:
+We then modify our model configuration to use that bootstrapper:
 
 ```java
 public class AppConfig extends au.id.lagod.dm.persistence.config.AppConfig {
@@ -330,4 +346,480 @@ public class CustomerTest extends TextKeyCollectionPersistenceTests<Customer>{
 }
 ```
 
-Once we've implemented a way to get the collection manager, the test base class can a set of ten basic tests for operations like "get" and "delete".  To this we'd normally add domain specific tests.
+Once we've implemented a way to get the collection manager, the test base class can generate a set of ten basic tests for operations like "get" and "delete".  To this we'd normally add domain specific tests.
+
+# Build out the model
+
+## Create a child collection
+
+We'll add the group entity as a child of customer.  First the entity itself:
+
+```java
+package au.id.lagod.dmexample.model.group;
+
+import javax.persistence.Column;
+import javax.persistence.GeneratedValue;
+import javax.persistence.GenerationType;
+import javax.persistence.Id;
+import javax.persistence.JoinColumn;
+import javax.persistence.ManyToOne;
+import javax.validation.constraints.Size;
+
+import org.hibernate.validator.constraints.NotBlank;
+
+import au.id.lagod.dm.base.BaseDomainObject;
+import au.id.lagod.dm.base.ChildDomainObject;
+import au.id.lagod.dm.base.TextKey;
+import au.id.lagod.dmexample.model.customer.Customer;
+
+@Entity
+@Table(name="groups")
+public class Group extends BaseDomainObject implements ChildDomainObject {
+
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @Column(name = "id")            protected Long id;
+    
+    @Column(name="description", length = 255)
+    @NotBlank @Size(max=255)                                            protected String description;
+    
+    @TextKey
+    @Column(name="label", length = 20)
+    @NotBlank @Size(max=20)                                             protected String label;
+    
+    @ManyToOne
+    @JoinColumn(name="customer_id")                                     protected Customer customer;
+
+    protected Group() {}
+    
+    protected Group(Customer customer, String code) {
+        this.customer = customer;
+        this.description = code;
+        this.label = code;
+    }
+    
+    @Override
+    public Long getId() {
+        return id;
+    }
+    
+    public String getDescription() { return description; }
+    public String getLabel() { return label; }
+
+    @Override
+    public BaseDomainObject getParent() {
+        return customer;
+    }
+
+    
+}
+```
+
+Implementing the ChildDomainObject interface is mostly useful for generating tests.
+
+Now the manager:
+
+```java
+package au.id.lagod.dmexample.model.group;
+
+import java.util.Set;
+
+import au.id.lagod.dm.base.DomainObjectCollectionManager;
+import au.id.lagod.dmexample.model.customer.Customer;
+
+public class GroupManager extends DomainObjectCollectionManager<Group> {
+    
+    private Customer customer;
+    
+    public GroupManager(Customer customer, Set<Group> g) {
+        super(g);
+        this.customer = customer;
+    }
+
+    @Override
+    protected Group instantiate(String name) {
+        return new Group(customer, name);
+    }
+
+    @Override
+    public Class<Group> getManagedObjectClass() {
+        return Group.class;
+    }
+
+}
+```
+
+Very similar to the root collection, with two differences.  
+
+The first is the parent object, customer.  You can see that the parent/child hierarchy applies to the managers, not just the entities.  This is the collection of groups for a particular customer, and there is no collection of all groups that maps to the entire groups table.  To put it another way, a group only makes sense in the context of a customer.
+
+The second is that we supply a backing collection in the constructor.  This is the normal mode for managers.  The root managers are different because of the bootstrapping process, but all other managers are dealing with JPA-managed collections.  This will become clearer when we put this collection into its parent entity:
+
+```java
+public class Customer extends BaseDomainObject {
+
+    ...
+
+    @OneToMany(cascade = CascadeType.ALL, 
+            mappedBy = "customer", orphanRemoval = true)                protected Set<Group> groupSet = new HashSet<Group>();
+
+
+    public GroupManager getGroups() {
+        return new GroupManager(this, groupSet);
+    }
+
+}
+```
+
+JPA will manage the collection and the items in it, but then for all external access we wrap the underlying JPA collection in our manager object and return that.
+
+Finally the test class:
+
+```java
+package au.id.lagod.dmexample.model;
+
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.test.context.ContextConfiguration;
+
+import au.id.lagod.dm.base.DomainObjectCollectionManager;
+import au.id.lagod.dm.test.BaseChildObjectPersistenceTests;
+import au.id.lagod.dmexample.model.customer.Customer;
+import au.id.lagod.dmexample.model.group.Group;
+
+@ContextConfiguration(classes = {au.id.lagod.dmexample.config.AppConfig.class})
+public class GroupTest extends BaseChildObjectPersistenceTests<Group, Customer> {
+
+    @Autowired
+    protected ExampleModel model;
+    
+    @Override
+    protected void doSetupBeforeTransaction() {
+        model.getCustomers().create(getParentName());
+        super.doSetupBeforeTransaction();
+    }
+
+    @Override
+    protected void doTeardownAfterTransaction() {
+        super.doTeardownAfterTransaction();
+        removeParent();
+    }
+
+    @Override
+    public Customer getParent() {
+        return model.customers(getParentName());
+    }
+
+    @Override
+    protected void removeParent() {
+        model.getCustomers().remove(getParent());
+        
+    }
+
+    @Override
+    protected DomainObjectCollectionManager<Group> getChildObjectManager() {
+        return getParent().getGroups();
+    }
+
+}
+```
+
+Because a Group can only exist in the context of a Customer, the test class has some setup and teardown to do.  Note also that we extend a different test class than before.  Knowing that this is a child object means we can require some extra methods and also generate one extra test, cascading delete from the parent.
+
+Our model also has a Folder object, which we implement in exactly the same way as Group, which lets us move on to:
+
+## Association objects
+
+There's a many-to-many relationship between folders and groups.  We model that using an association object, GroupFolder, and a pair of one-to-many relationships, Group -> GroupFolder and Folder -> GroupFolder.
+
+The entity itself is simple enough:
+
+```java
+package au.id.lagod.dmexample.model.group.folder;
+
+import javax.persistence.Column;
+import javax.persistence.Entity;
+import javax.persistence.GeneratedValue;
+import javax.persistence.GenerationType;
+import javax.persistence.Id;
+import javax.persistence.JoinColumn;
+import javax.persistence.ManyToOne;
+import javax.persistence.Table;
+
+import au.id.lagod.dmexample.model.customer.folder.Folder;
+import au.id.lagod.dmexample.model.group.Group;
+
+@Entity
+@Table(name="group_folders")
+public class GroupFolder {
+
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @Column(name = "id", updatable = false, nullable = false)   
+                                                        protected Long id;
+    
+    @ManyToOne 
+    @JoinColumn(name="group_id")                protected Group group;
+
+    @ManyToOne 
+    @JoinColumn(name="folder_id")               protected Folder folder; 
+
+    protected GroupFolder() {}
+    
+    protected GroupFolder(Group group, Folder folder) {
+        this.group = group;
+        this.folder = folder;
+    }
+    
+    public Group getGroup() { return group; }
+    public Folder getFolder() { return folder; }
+    
+}
+```
+
+The managers have to take care of both ends of the association.  The algorithms are general, but as Java doesn't have real type parameters we have to implement them in the concrete managers.  
+
+```java
+package au.id.lagod.dmexample.model.group.folder;
+
+import java.util.Collection;
+
+import au.id.lagod.dm.base.AssociationCollectionManager;
+import au.id.lagod.dmexample.model.customer.folder.Folder;
+import au.id.lagod.dmexample.model.group.Group;
+
+public class FolderGroupManager extends AssociationCollectionManager<Folder, GroupFolder, Group> {
+
+    public FolderGroupManager(Folder parent, Collection<GroupFolder> c) {
+        super(parent, c, "group",
+                Group.class,
+                GroupFolder.class);
+    }
+
+    @Override
+    protected GroupFolder newAssociationObject(Group associate) {
+        GroupFolder gf = new GroupFolder(associate, parent);
+        parent.getGroupFolders().add(gf);
+        associate.getGroupFolders().add(gf);
+        return gf;
+    }
+
+    @Override
+    protected void removeAssociationObject(GroupFolder ao) {
+        parent.getGroupFolders().remove(ao);
+        ao.getFolder().getGroupFolders().remove(ao);
+    }
+
+    @Override
+    protected Group getAssociate(GroupFolder ao) {
+        return ao.getGroup();
+    }
+
+}
+```
+The two managers are almost identical, just with the types flipped.  
+
+```java
+package au.id.lagod.dmexample.model.group.folder;
+
+import java.util.Collection;
+
+import au.id.lagod.dm.base.AssociationCollectionManager;
+import au.id.lagod.dmexample.model.customer.folder.Folder;
+import au.id.lagod.dmexample.model.group.Group;
+
+public class GroupFolderManager extends AssociationCollectionManager<Group, GroupFolder, Folder> {
+
+    public GroupFolderManager(Group parent, Collection<GroupFolder> c) {
+        super(parent, c, "folder",
+                Folder.class,
+                GroupFolder.class);
+    }
+
+    @Override
+    protected GroupFolder newAssociationObject(Folder associate) {
+        GroupFolder gf = new GroupFolder(parent, associate);
+        parent.getGroupFolders().add(gf);
+        associate.getGroupFolders().add(gf);
+        return gf;
+    }
+
+    @Override
+    protected void removeAssociationObject(GroupFolder ao) {
+        parent.getGroupFolders().remove(ao);
+        ao.getFolder().getGroupFolders().remove(ao);
+    }
+
+    @Override
+    protected Folder getAssociate(GroupFolder ao) {
+        return ao.getFolder();
+    }
+
+}
+```
+
+And then add the collections and managers to the parent objects:
+
+```java
+public class Group extends BaseDomainObject implements ChildDomainObject {
+
+    @OneToMany(mappedBy="group", cascade = CascadeType.ALL, orphanRemoval = true)
+    protected Set<GroupFolder> folderSet = new HashSet<GroupFolder>();
+
+    public GroupFolderManager getGroupFolders() {
+        return new GroupFolderManager(this, folderSet);
+    }
+
+}
+```
+
+```java
+public class Folder extends BaseDomainObject implements ChildDomainObject {
+
+    @OneToMany(mappedBy="group", cascade = CascadeType.ALL, orphanRemoval = true)
+    protected Set<GroupFolder> groupSet = new HashSet<GroupFolder>();
+
+    public FolderGroupManager getGroupFolders() {
+        return new FolderGroupManager(this, groupSet);
+    }
+
+}
+```
+
+Finally the test class.  The basic idea is that we have manage the two parents of the association, so that the tests can test creating and removing associations between them.  This works reasonably cleanly because in this case both parents have text keys.  If that's not true there's a bunch more logic you have to override and the benefit of the base test class is somewhat diluted.
+
+```java
+package au.id.lagod.dmexample.model;
+
+import static org.junit.Assert.assertEquals;
+
+import org.junit.Ignore;
+import org.junit.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.test.context.ContextConfiguration;
+
+
+import au.id.lagod.dm.base.DomainObjectCollectionManager;
+import au.id.lagod.dm.test.AssociationPersistenceTests;
+import au.id.lagod.dmexample.model.customer.folder.Folder;
+import au.id.lagod.dmexample.model.group.Group;
+import au.id.lagod.dmexample.model.group.folder.GroupFolder;
+import au.id.lagod.dmexample.model.group.folder.GroupFolderManager;
+
+@ContextConfiguration(classes = {au.id.lagod.dmexample.config.AppConfig.class})
+public class GroupFolderTest extends AssociationPersistenceTests<GroupFolder, Group, Folder> {
+    private static final String CUSTOMER_NAME = "GroupFolderTest";
+    @Autowired
+    protected ExampleModel model;
+    
+    @Override
+    protected void doSetupBeforeTransaction(){
+        model.getCustomers().create(CUSTOMER_NAME);
+        getParent1Manager().create(parent1Name);
+        getParent2Manager().create(parent2Name);
+        getParent2Manager().create(parent2InTestName);
+        super.doSetupBeforeTransaction();
+    }
+    
+    @Override
+    protected void doTeardownAfterTransaction(){
+        super.doTeardownAfterTransaction();
+        model.getCustomers().remove(model.customers(CUSTOMER_NAME));
+    }
+
+
+    @Override
+    protected DomainObjectCollectionManager<Group> getParent1Manager() {
+        return model.customers(CUSTOMER_NAME).getGroups();
+    }
+
+    @Override
+    protected DomainObjectCollectionManager<Folder> getParent2Manager() {
+        return model.customers(CUSTOMER_NAME).getFolders();
+    }
+
+    @Override
+    protected GroupFolderManager getChildObjectManager() {
+        return getParent1().getGroupFolders();
+    }
+
+    @Override
+    public Group getParent1() {
+        return getParent1Manager().get(parent1Name);
+    }
+
+    @Override
+    protected Folder getParent2() {
+        return getParent2Manager().get(parent2Name);
+    }
+
+    @Override
+    protected Folder getParent2InTest() {
+        return getParent2Manager().get(parent2InTestName);
+    }
+
+    @Override
+    protected String getFindKey() {
+        return "folder." + Folder.getTextKeyField(Folder.class);
+    }
+
+    @Override
+    protected Object getFindValue() {
+        return getParent2().getTextKey();
+    }
+    
+    @Override
+    @Test
+    public void testGetAttached() {
+        sf.getCurrentSession().update(domainObject);
+        sf.getCurrentSession().update(((GroupFolder) domainObject).getFolder());
+        
+        GroupFolder domainObject2 = getChildObject();
+        
+        assertEquals(domainObject.getId(), domainObject2.getId());
+        assertEquals(domainObject, domainObject2);
+
+        checkCreatedObject(domainObject2);
+    }
+
+
+
+
+
+}
+```
+
+Note the teardown method just deletes the customer and relies on cascading to do the rest.
+
+We have a go at testing detached and then re-attached objects.  This is a pretty dodgy thing to do in general.  It's nice if this test works, but feel free to ignore it if it's hard to implement.
+
+### A note about association schemas
+
+We have the luxury of designing the database schema for this example project, so we're going to do two things that simplify the inherent ugliness of association mappings:
+
+- use a join table
+- make sure the join table has its own primary key column
+
+There are robust methods for dealing with schemas that don't have those, but they are verbose and don't really add anything conceptually.  They're workarounds for bad (from an ORM point of view) schemas, and they look like workarounds, so we've taken the coward's way out here.
+
+### A note about package structure
+
+The package structure is somewhat arbitrary, but here's the reasoning. 
+
+I want to keep all the association classes (the association object and the two managers) together.  Between the three of them they are the definition of the association.  What I don't want to do is have one manager in the group package, the other in the folder package, and the association object somewhere else.
+
+Given that, it doesn't much matter whether my group-folder package goes under group, under folder, or neither.  Sometimes it's clear that you'll manage the association mostly from one side (i.e. add groups to folders more often than you'll add folders to groups).  In this case I've chosen to favour the group side.
+
+# Advanced topics
+
+So far we have a root customer object, child collections, and associations.  You can build out an entire domain model just like this.  However, it's a pretty dumb model so far, with not much in the way of real domain logic, and we've really just stayed on the happy path.  Time to stray a little.
+
+## Finders
+
+## Validation
+
+## Optimizations
+
+## Non-cascaded relationships
+
+## Three-way many-to-many relationships
+
+## Objects without natural keys
+
