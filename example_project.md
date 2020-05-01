@@ -813,9 +813,52 @@ So far we have a root customer object, child collections, and associations.  You
 
 ## Finders
 
+Every collection manager has a CollectionFinder by default.  FinderReplacer is there to swap that out for a HibernateFinder instead.  Queries are treated like a dangerous but necessary exception for a few reasons. The main one is that dm has a strong collection paradigm with a lot of emphasis on how things are connected to each other, and direct queries are an instant breach of every encapsulation wall there is.  So there's a kind of graceful degradation path, starting with the collection finder, then the vanilla HibernateFinder which is just a drop-in replacement with the same interface, and then finally a custom HibernateFinder subclass where you can write your own queries.  
+
+Even once you have a custom HibernateFinder, it should implement an interface for which there's a CollectionFinder implementation as well.  This is kind of double-work, but it has two benefits: one is the model still works when disconnected from the DB, which is great for unit tests; and the other is that if you're struggling to write a collection-based equivalent of your query, that's a good sign that you're crossing too many boundaries in your SQL.  
+
+And then of course for the ultimate fallback, you can just ignore the unit test-ability, ignore the collection equivalent, and go for it.  I just wanted to make it feel like a hack because it *is* a hack.
+
+The other thing is that jumping straight to SQL is everyone's go-to premature optimisation, where as in fact there are many situations where it's actually slower, and many more where the difference doesn't matter (and certainly isn't worth driving a truck through your model for).
+
 ## Validation
 
 ## Optimizations
+
+As always, if you need to process large amounts of complex data then Hibernate isn't a good choice.  You may even need to write custom SQL for each use case.  However, for the "human scale" problems that dm is aimed at, querying isn't the main culprit for performance problems.  If you mark -to-one associations as lazy then most fetches will involve one table, and querying many thousands of records is relatively quick.  The main issue with collections that size is hydration (mapping the resultset rows into objects), and there are some simple things that make that faster.
+
+Like all optimizations, all of these things make the code less clear and more bug-prone, so use them only when testing indicates that you need them.
+
+### Use a full-service constructor
+
+Create a constructor for the entity that includes every field.  Hibernate will use that constructor to populate the entity.  Without it, Hibernate will use reflection, which is significantly slower over hundreds of entities.
+
+### Mark -to-one relationships as lazy
+
+By default, many-to-one relationships are eagerly fetched.  Make them lazy to avoid unnecessary joins and reduce the number of entities being hydrated.
+
+### But avoid repeated lazy loads
+
+Relationships that you always (or usually) follow should not be marked lazy.  If you know you're going to load it anyway, an eager fetch is faster than a lazy fetch. A good example is the many-to-one relationship a child object has with the parent.
+
+### Use read-only transactions
+
+Read-only transactions are no faster, but they do use significantly less memory, so if you have a big enough result set that you're thinking about performance optimisation then throw this one in as well.
+
+### Avoid very long lists of fields
+
+Hydration overhead is per-field.  Splitting little-used fields out into a subsidiary object can have a benefit over dozens of fields and thousands of entities.  The greatest benefit, but also the greatest obfuscation of the model, comes from dividing your entity in a summary entity and a full entity, both mapped to the same table.  The complexity here comes from the fact that you have to manage keeping the two in sync and/or casting between them.  But even using an embedded object, although it doesn't affect fetch, does reduce hydration overhead.
+
+### Cache XML to POJO conversions
+
+Parsing XML fields into POJOs can have an impact over thousands of entities, so modify getters based on underlying xml fields to cache their results.  Don't forget to invalidate the cache!
+
+### Switch to a hibernate finder
+
+The default collection finder will load all the entities in the collection, and then filter.  The hibernate finder filters (adds  WHERE clause to the query), and then loads.  For a few dozen to a hundred entities the difference is negligible, not enough to justify the added code.  Above that, the difference is still negligible if you load most records anyway.  When you're loading a small subset of a large collection, the hibernate finder can make a big difference.
+
+The standard hibernate finder follows the same search syntax as the collection finder, so it's a drop-in replacement.  You can extend it to add custom filtering logic or even handcrafted queries if needed.
+
 
 ## Non-cascaded relationships
 
