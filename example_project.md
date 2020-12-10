@@ -228,6 +228,8 @@ This is all pretty standard JPA, except for the @TextKey annotation.  @TextKey d
 
 Note that JPA requires a non-private no-arg constructor.
 
+The main constructor should just set up the entity itself.  It should *not* create any relationships with other entities.  If those are needed, they should be created in the manager's create() or instantiate() methods.  The reason is that until the entity is added to its parent collection, it doesn't really "exist" in the model; it won't be persisted and relationships involving it might break when persisted.
+
 We always need a manager, which is like a souped-up collection.  For that we extend the DomainObjectCollectionManager class:
 
 ```java
